@@ -237,7 +237,15 @@ impl Unixstream {
                 Err(nix::Error::EPIPE | nix::Error::ECONNRESET) => {
                     return Err(WriteError::ProcessNotRunning)
                 }
-                Err(e) => return Err(WriteError::Internal(e)),
+                Err(e) => {
+                    if bytes_send > 0 {
+                        log::error!(
+                            "Failed mid-frame stream write after {bytes_send} bytes: {e:?}"
+                        );
+                        return Err(WriteError::ProcessNotRunning);
+                    }
+                    return Err(WriteError::Internal(e));
+                }
             }
         }
         self.last_partial_write_length = 0;

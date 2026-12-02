@@ -140,6 +140,15 @@ impl NetBackend for Unixgram {
                 self.retries += 1;
                 return Err(WriteError::NothingWritten);
             }
+            // On macOS, if recv() already consumed the pending ECONNRESET on a
+            // disconnected socketpair, send() sees unp_conn == NULL and returns EDESTADDRREQ.
+            Err(
+                nix::Error::EPIPE
+                | nix::Error::ECONNRESET
+                | nix::Error::ECONNREFUSED
+                | nix::Error::ENOTCONN
+                | nix::Error::EDESTADDRREQ,
+            ) => return Err(WriteError::ProcessNotRunning),
             Err(e) => return Err(WriteError::Internal(e)),
         };
         if self.retries > 0 {
@@ -169,5 +178,33 @@ impl NetBackend for Unixgram {
     #[cfg(target_os = "macos")]
     fn write_retry_delay_us(&self) -> u64 {
         50
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nix::sys::socket::socketpair;
+
+    #[test]
+    fn write_frame_closed_peer_returns_process_not_running() {
+        let (ours, peer) = socketpair(
+            AddressFamily::Unix,
+            SockType::Datagram,
+            None,
+            SockFlag::empty(),
+        )
+        .unwrap();
+        let mut backend = Unixgram::new(ours);
+        drop(peer);
+
+        let mut frame = vec![0u8; crate::virtio::net::VNET_HDR_LEN + 64];
+        let err = backend
+            .write_frame(crate::virtio::net::VNET_HDR_LEN, &mut frame)
+            .expect_err("write to closed peer must fail");
+        assert!(
+            matches!(err, WriteError::ProcessNotRunning),
+            "expected ProcessNotRunning, got {err:?}"
+        );
     }
 }
