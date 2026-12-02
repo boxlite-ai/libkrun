@@ -237,7 +237,15 @@ impl Unixstream {
                 Err(nix::Error::EPIPE | nix::Error::ECONNRESET) => {
                     return Err(WriteError::ProcessNotRunning)
                 }
-                Err(e) => return Err(WriteError::Internal(e)),
+                Err(e) => {
+                    if bytes_send > 0 {
+                        log::error!(
+                            "Failed mid-frame stream write after {bytes_send} bytes: {e:?}"
+                        );
+                        return Err(WriteError::ProcessNotRunning);
+                    }
+                    return Err(WriteError::Internal(e));
+                }
             }
         }
         self.last_partial_write_length = 0;
@@ -320,19 +328,12 @@ impl NetBackend for Unixstream {
 mod tests {
     use super::*;
     use crate::virtio::net::MAX_BUFFER_SIZE;
-    use nix::sys::socket::socketpair;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
     fn pair() -> (Unixstream, UnixStream) {
-        let (ours, peer) = socketpair(
-            AddressFamily::Unix,
-            SockType::Stream,
-            None,
-            SockFlag::empty(),
-        )
-        .unwrap();
-        (Unixstream::new(ours), UnixStream::from(peer))
+        let (ours, peer) = UnixStream::pair().unwrap();
+        (Unixstream::new(ours.into()), peer)
     }
 
     fn framed(payload: &[u8]) -> Vec<u8> {
@@ -497,6 +498,7 @@ mod tests {
         peer.write_all(&bytes).unwrap();
         // A truncated second frame: prefix plus three of its eight bytes.
         peer.write_all(&framed(b"truncate")[..7]).unwrap();
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
 
         assert_frame(backend.read_frame(&mut buf), &buf, b"complete");
@@ -581,6 +583,7 @@ mod tests {
         }
         let peer = reader.join().unwrap();
         // A closed peer is reported, never a signal or a panic.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
         let mut buf = vec![0u8; VNET_HDR_LEN + 64];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

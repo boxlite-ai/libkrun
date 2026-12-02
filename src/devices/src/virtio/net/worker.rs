@@ -559,7 +559,10 @@ impl NetWorker {
                             self.tx_has_deferred_frame = true;
                             return self.signal_used_queues();
                         }
-                        Err(e) => self.close_backend_for_tx(e),
+                        Err(e @ WriteError::ProcessNotRunning) => self.close_backend_for_tx(e),
+                        Err(e @ WriteError::Internal(_)) => {
+                            log::error!("Failed to process tx: {e:?}");
+                        }
                     }
                 }
                 _ => log::debug!("Dropping guest TX frame"),

@@ -3,10 +3,10 @@ use crate::legacy::DummyIrqChip;
 use crate::virtio::net::device::{Net, VirtioNetBackend};
 use crate::virtio::queue::VIRTQ_DESC_F_WRITE;
 use crate::virtio::{Descriptor, Queue, VirtioDevice};
-use nix::sys::socket::{setsockopt, socketpair, sockopt, AddressFamily, SockFlag, SockType};
+use nix::sys::socket::{getsockopt, setsockopt, sockopt};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::IntoRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -101,13 +101,7 @@ impl Rig {
     }
 
     fn start(mem: GuestMemoryMmap, rx: Queue, tx: Queue, start_frozen: bool) -> Rig {
-        let (ours, peer) = socketpair(
-            AddressFamily::Unix,
-            SockType::Stream,
-            None,
-            SockFlag::empty(),
-        )
-        .unwrap();
+        let (ours, peer) = UnixStream::pair().unwrap();
         let backend_fd = ours.into_raw_fd();
         let mut net = Net::new(
             "snapshot-net".to_string(),
@@ -126,7 +120,6 @@ impl Rig {
             net.activate(mem.clone(), interrupt.clone(), vec![rx_q, tx_q])
         }
         .unwrap();
-        let peer = UnixStream::from(peer);
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         Rig {
             mem,
@@ -666,4 +659,159 @@ fn snapshot_net_restore_with_new_backend_drops_cut_tx_and_flows() {
     target.assert_peer_idle();
     assert_eq!(target.used_idx(TX_USED), 6, "a TX completion repeated");
     target.net.stop_worker();
+}
+
+fn submit_tx_at(mem: &GuestMemoryMmap, posted: &mut u16, addr: u64, payload: &[u8]) {
+    let slot = *posted % QSIZE;
+    let mut bytes = vec![0u8; VNET_HDR_LEN];
+    bytes.extend_from_slice(payload);
+    mem.write_slice(&bytes, GuestAddress(addr)).unwrap();
+    let descriptor = Descriptor {
+        addr,
+        len: bytes.len() as u32,
+        flags: 0,
+        next: 0,
+    };
+    mem.write_obj(descriptor, GuestAddress(TX_DESC + 16 * u64::from(slot)))
+        .unwrap();
+    mem.write_obj(slot, GuestAddress(TX_AVAIL + 4 + 2 * u64::from(slot)))
+        .unwrap();
+    *posted = posted.wrapping_add(1);
+    mem.write_obj(*posted, GuestAddress(TX_AVAIL + 2)).unwrap();
+}
+
+fn wait_used_idx(mem: &GuestMemoryMmap, used: u64, target: u16) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let current: u16 = mem.read_obj(GuestAddress(used + 2)).unwrap();
+        if current == target {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "used ring {used:#x} stuck at {current} (want {target})"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn unixgram_tx_emsgsize_keeps_backend_open_for_subsequent_frames() {
+    let (ours, peer) = UnixDatagram::pair().unwrap();
+    setsockopt(&ours, sockopt::SndBuf, &2048).unwrap();
+    let actual_sndbuf = getsockopt(&ours, sockopt::SndBuf).unwrap();
+    let oversized_len = (actual_sndbuf + 1024).min(MAX_BUFFER_SIZE - VNET_HDR_LEN - 1);
+    assert!(
+        oversized_len > actual_sndbuf && oversized_len < MAX_BUFFER_SIZE - VNET_HDR_LEN,
+        "unexpected oversized_len={oversized_len} for actual_sndbuf={actual_sndbuf}"
+    );
+
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x60000)]).unwrap();
+    let (rx_q, _rx_kick) = device_queue(queue(RX_DESC, RX_AVAIL, RX_USED));
+    let (tx_q, tx_kick) = device_queue(queue(TX_DESC, TX_AVAIL, TX_USED));
+    let mut net = Net::new(
+        "unixgram-emsgsize".to_string(),
+        VirtioNetBackend::UnixgramFd(ours.into_raw_fd()),
+        [2, 0, 0, 0, 0, 1],
+        0,
+    )
+    .unwrap();
+    let interrupt =
+        InterruptTransport::new(DummyIrqChip::new().into(), "test".to_string()).unwrap();
+    net.activate(mem.clone(), interrupt, vec![rx_q, tx_q])
+        .unwrap();
+
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    let mut tx_posted = 0u16;
+    let oversized_payload = payload(0xaa, oversized_len);
+    submit_tx_at(&mem, &mut tx_posted, TX_BUFS, &oversized_payload);
+    tx_kick.write(1).unwrap();
+    wait_used_idx(&mem, TX_USED, 1);
+
+    let small_payload = payload(0x55, 64);
+    submit_tx_at(&mem, &mut tx_posted, TX_BUFS + 0x18000, &small_payload);
+    tx_kick.write(1).unwrap();
+    wait_used_idx(&mem, TX_USED, 2);
+
+    let mut recv_buf = vec![0u8; 256];
+    let n = peer
+        .recv(&mut recv_buf)
+        .expect("peer must receive subsequent small frame after EMSGSIZE");
+    assert_eq!(&recv_buf[..n], &small_payload[..]);
+
+    net.stop_worker();
+}
+
+#[test]
+fn unixgram_tx_disconnect_closes_backend_and_stops_worker() {
+    // 1. Direct NetWorker check: closing peer sets backend_closed = true on TX.
+    {
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+        let (rx_q, _rx_kick) = device_queue(queue(RX_DESC, RX_AVAIL, RX_USED));
+        let (tx_q, _tx_kick) = device_queue(queue(TX_DESC, TX_AVAIL, TX_USED));
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "test".to_string()).unwrap();
+        let (_cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let control = NetWorkerControl {
+            stop_fd: EventFd::new(EFD_NONBLOCK).unwrap(),
+            control_fd: EventFd::new(EFD_NONBLOCK).unwrap(),
+            wake_fd: EventFd::new(EFD_NONBLOCK).unwrap(),
+            commands: cmd_rx,
+        };
+        let mut worker = NetWorker::new(
+            rx_q,
+            tx_q,
+            interrupt,
+            mem.clone(),
+            0,
+            VirtioNetBackend::UnixgramFd(ours.into_raw_fd()),
+            control,
+        )
+        .unwrap();
+
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(peer);
+        let mut tx_posted = 0u16;
+        submit_tx_at(&mem, &mut tx_posted, TX_BUFS, &payload(0x11, 64));
+        worker.rx_pending = true;
+        worker.tx_pending = true;
+        worker.pump();
+        assert!(
+            worker.backend_closed,
+            "disconnect must mark backend_closed = true"
+        );
+        wait_used_idx(&mem, TX_USED, 1);
+    }
+
+    // 2. Full worker integration check: subsequent TX does not block and stop_worker exits cleanly.
+    let (ours, peer) = UnixDatagram::pair().unwrap();
+    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+    let (rx_q, _rx_kick) = device_queue(queue(RX_DESC, RX_AVAIL, RX_USED));
+    let (tx_q, tx_kick) = device_queue(queue(TX_DESC, TX_AVAIL, TX_USED));
+    let mut net = Net::new(
+        "unixgram-disconnect".to_string(),
+        VirtioNetBackend::UnixgramFd(ours.into_raw_fd()),
+        [2, 0, 0, 0, 0, 1],
+        0,
+    )
+    .unwrap();
+    let interrupt =
+        InterruptTransport::new(DummyIrqChip::new().into(), "test".to_string()).unwrap();
+    net.activate(mem.clone(), interrupt, vec![rx_q, tx_q])
+        .unwrap();
+
+    peer.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(peer);
+    let mut tx_posted = 0u16;
+    submit_tx_at(&mem, &mut tx_posted, TX_BUFS, &payload(0x22, 64));
+    tx_kick.write(1).unwrap();
+    wait_used_idx(&mem, TX_USED, 1);
+
+    submit_tx_at(&mem, &mut tx_posted, TX_BUFS + 0x800, &payload(0x33, 64));
+    tx_kick.write(1).unwrap();
+    wait_used_idx(&mem, TX_USED, 2);
+
+    net.stop_worker();
 }
