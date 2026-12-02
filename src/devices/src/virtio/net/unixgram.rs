@@ -184,18 +184,13 @@ impl NetBackend for Unixgram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::socket::socketpair;
+    use std::os::unix::net::UnixDatagram;
 
     #[test]
     fn write_frame_closed_peer_returns_process_not_running() {
-        let (ours, peer) = socketpair(
-            AddressFamily::Unix,
-            SockType::Datagram,
-            None,
-            SockFlag::empty(),
-        )
-        .unwrap();
-        let mut backend = Unixgram::new(ours);
+        let (ours, peer) = UnixDatagram::pair().unwrap();
+        let mut backend = Unixgram::new(ours.into());
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
 
         let mut frame = vec![0u8; crate::virtio::net::VNET_HDR_LEN + 64];

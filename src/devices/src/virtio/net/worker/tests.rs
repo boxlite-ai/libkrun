@@ -3,9 +3,7 @@ use crate::legacy::DummyIrqChip;
 use crate::virtio::net::device::{Net, VirtioNetBackend};
 use crate::virtio::queue::VIRTQ_DESC_F_WRITE;
 use crate::virtio::{Descriptor, Queue, VirtioDevice};
-use nix::sys::socket::{
-    getsockopt, setsockopt, socketpair, sockopt, AddressFamily, SockFlag, SockType,
-};
+use nix::sys::socket::{getsockopt, setsockopt, sockopt};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -103,13 +101,7 @@ impl Rig {
     }
 
     fn start(mem: GuestMemoryMmap, rx: Queue, tx: Queue, start_frozen: bool) -> Rig {
-        let (ours, peer) = socketpair(
-            AddressFamily::Unix,
-            SockType::Stream,
-            None,
-            SockFlag::empty(),
-        )
-        .unwrap();
+        let (ours, peer) = UnixStream::pair().unwrap();
         let backend_fd = ours.into_raw_fd();
         let mut net = Net::new(
             "snapshot-net".to_string(),
@@ -128,7 +120,6 @@ impl Rig {
             net.activate(mem.clone(), interrupt.clone(), vec![rx_q, tx_q])
         }
         .unwrap();
-        let peer = UnixStream::from(peer);
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         Rig {
             mem,
@@ -706,13 +697,7 @@ fn wait_used_idx(mem: &GuestMemoryMmap, used: u64, target: u16) {
 
 #[test]
 fn unixgram_tx_emsgsize_keeps_backend_open_for_subsequent_frames() {
-    let (ours, peer) = socketpair(
-        AddressFamily::Unix,
-        SockType::Datagram,
-        None,
-        SockFlag::empty(),
-    )
-    .unwrap();
+    let (ours, peer) = UnixDatagram::pair().unwrap();
     setsockopt(&ours, sockopt::SndBuf, &2048).unwrap();
     let actual_sndbuf = getsockopt(&ours, sockopt::SndBuf).unwrap();
     let oversized_len = (actual_sndbuf + 1024).min(MAX_BUFFER_SIZE - VNET_HDR_LEN - 1);
@@ -736,7 +721,6 @@ fn unixgram_tx_emsgsize_keeps_backend_open_for_subsequent_frames() {
     net.activate(mem.clone(), interrupt, vec![rx_q, tx_q])
         .unwrap();
 
-    let peer = UnixDatagram::from(peer);
     peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 
     let mut tx_posted = 0u16;
@@ -763,13 +747,7 @@ fn unixgram_tx_emsgsize_keeps_backend_open_for_subsequent_frames() {
 fn unixgram_tx_disconnect_closes_backend_and_stops_worker() {
     // 1. Direct NetWorker check: closing peer sets backend_closed = true on TX.
     {
-        let (ours, peer) = socketpair(
-            AddressFamily::Unix,
-            SockType::Datagram,
-            None,
-            SockFlag::empty(),
-        )
-        .unwrap();
+        let (ours, peer) = UnixDatagram::pair().unwrap();
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
         let (rx_q, _rx_kick) = device_queue(queue(RX_DESC, RX_AVAIL, RX_USED));
         let (tx_q, _tx_kick) = device_queue(queue(TX_DESC, TX_AVAIL, TX_USED));
@@ -793,6 +771,7 @@ fn unixgram_tx_disconnect_closes_backend_and_stops_worker() {
         )
         .unwrap();
 
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         drop(peer);
         let mut tx_posted = 0u16;
         submit_tx_at(&mem, &mut tx_posted, TX_BUFS, &payload(0x11, 64));
@@ -807,13 +786,7 @@ fn unixgram_tx_disconnect_closes_backend_and_stops_worker() {
     }
 
     // 2. Full worker integration check: subsequent TX does not block and stop_worker exits cleanly.
-    let (ours, peer) = socketpair(
-        AddressFamily::Unix,
-        SockType::Datagram,
-        None,
-        SockFlag::empty(),
-    )
-    .unwrap();
+    let (ours, peer) = UnixDatagram::pair().unwrap();
     let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
     let (rx_q, _rx_kick) = device_queue(queue(RX_DESC, RX_AVAIL, RX_USED));
     let (tx_q, tx_kick) = device_queue(queue(TX_DESC, TX_AVAIL, TX_USED));
@@ -829,6 +802,7 @@ fn unixgram_tx_disconnect_closes_backend_and_stops_worker() {
     net.activate(mem.clone(), interrupt, vec![rx_q, tx_q])
         .unwrap();
 
+    peer.shutdown(std::net::Shutdown::Both).unwrap();
     drop(peer);
     let mut tx_posted = 0u16;
     submit_tx_at(&mem, &mut tx_posted, TX_BUFS, &payload(0x22, 64));
